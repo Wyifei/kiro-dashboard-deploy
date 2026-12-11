@@ -1,0 +1,6 @@
+.venv/
+__pycache__/
+cid.log
+*.log
+kiro-output.json
+.DS_Store
