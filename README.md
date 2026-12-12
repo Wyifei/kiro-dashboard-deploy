@@ -74,6 +74,25 @@ Kiro 用户活动报告需要已在 Kiro 控制台中开启并写入 `KIRO_BUCKE
 kiro/AWSLogs/<账户ID>/KiroLogs/user_report/<region>/<yyyy>/<mm>/<dd>/...csv
 ```
 
+**Kiro 控制台中的 S3 位置必须写到 `kiro/` 前缀**，即 `s3://<KIRO_BUCKET>/kiro/`，不能只写桶名 `s3://<KIRO_BUCKET>/`：
+
+- Kiro 会在你填写的位置下自动生成 `AWSLogs/...`。填桶根目录时，报告会写到 `AWSLogs/...`，采集器读不到；
+- 如果桶策略只允许 `q.amazonaws.com` 写 `kiro/*`（推荐写法，也是本仓库 CDK 桶策略的写法），写根目录会被拒绝，桶会**一直为空**，而 Lambda 仍然返回 `total_files_copied: 0`、`errors` 为空，看起来一切正常。
+
+开启或修改后需要注意：
+
+- 报告每天 02:00 UTC 生成，内容是前一天的使用数据，**开启之前的日期不会补发**。所以开启后第二天才会看到第一个文件。
+- 新版 Kiro 控制台保存设置时，CloudTrail 中记录的是 `q.amazonaws.com` 的 `PutEnterpriseManagementResourceFiles` 和 `PublishEnterpriseManagementResource`，而不是 `UpdateProfile`。可以用下面的命令确认当前生效的目标路径：
+
+```bash
+aws cloudtrail lookup-events --region "$AWS_REGION" \
+  --lookup-attributes AttributeKey=EventName,AttributeValue=PutEnterpriseManagementResourceFiles \
+  --max-results 1 --query 'Events[0].CloudTrailEvent' --output text \
+  | python3 -c 'import json,sys; e=json.load(sys.stdin); print(e["eventTime"]); [print(l) for f in e["requestParameters"]["files"] for l in f["content"].splitlines() if "destination" in l]'
+```
+
+应能看到 `user_activity_report.csv_destination: "s3://<KIRO_BUCKET>/kiro/"`。CloudTrail 事件可能有 5~15 分钟的延迟。如果同时开启了 Prompt logging，它的目标路径同样要和桶策略允许的前缀一致。
+
 ```bash
 # 1) 确认有报告文件（应能看到 KIRO_IDE / KIRO_CLI / KIRO_CREW 等 CSV）
 aws s3 ls "s3://${KIRO_BUCKET}/kiro/AWSLogs/${ACCOUNT_ID}/KiroLogs/user_report/" --recursive | tail -5
@@ -144,6 +163,10 @@ aws s3api put-public-access-block --bucket "$TEMPLATE_BUCKET" \
 ```
 
 模板桶保持私有即可：CloudFormation 会用部署者自己的凭证读取模板。
+
+模板桶的作用：它是 Data Collection stack 的 `CFNSourceBucket`。CloudFormation 从这里加载子 stack 模板（如 `module-kiro-user-activity.yaml`）和 Step Functions 定义（`source/step-functions/crawler-state-machine.json`）。采集 Lambda 日常运行不读取它，但**以后每次 update `CidDataCollectionStack` 都需要它**，所以在切回官方模板（见第 9 节）之前不要删除。
+
+> 这一步和 2.4 中的 Kiro 报告桶都是用 CLI 创建的。如果希望这两个桶也用 IaC 管理，部署完成后可以按[附录：用 CDK 纳管 Kiro 报告桶和模板桶](#附录用-cdk-纳管-kiro-报告桶和模板桶)把它们导入 CDK stack。
 
 ### 4.2 部署 Data Collection stack
 
@@ -229,11 +252,26 @@ cid-cmd deploy \
 ```
 
 - `--resources` 指向本仓库里合并了 #1612 的看板定义，会覆盖官方目录中的旧版本。
-- `cid-cmd` 是交互式的。遇到提示时按需选择：
-  - 创建 Athena workgroup `CID`：选是；
-  - 创建 CID 的 Quick Suite 数据源角色：选是；
-  - 选择 Quick Suite 用户：选部署者自己。
+- `cid-cmd` 是交互式的，请在真正的终端里运行（不要放到脚本或 CI 中）。遇到提示时按需选择：
+  - DataSource：选 `CID-CMD-Athena <CREATE NEW DATASOURCE>`；
+  - QuickSight role：选 `CidCmdQuickSightDataSourceRole <ADD NEW ROLE>`（会创建该角色和一个名为 `AthenaAccess` 的客户托管策略）；
+  - timezone：选 `Asia/Shanghai`（SPICE 定时刷新使用的时区）；
+  - Quick Suite 用户：选部署者自己。
 - 部署完成后会输出看板的 URL。
+- 如果命令在打印 `Region: ...` 后**没有任何提示就结束**，这是 cid-cmd 4.4.21 的一个偶发问题（首次查询 `cid_parameters` 表时的竞态），直接重新执行同一条命令即可。
+- 不能交互时，可以追加参数 `--quicksight-user <用户名> --quicksight-datasource-id CID-CMD-Athena --quicksight-datasource-role CidCmdQuickSightDataSourceRole --timezone Asia/Shanghai -y`。注意：这种方式要求角色 `CidCmdQuickSightDataSourceRole` **已经存在**（cid-cmd 不会用这个参数新建角色），所以第一次部署建议用交互方式。
+
+**调整 SPICE 刷新时间。** cid-cmd 创建的每日刷新时间不一定在采集 Lambda（03:00 UTC）之后。建议把两个数据集都改为北京时间 12:00（04:00 UTC），保证当天导入的数据当天可见：
+
+```bash
+for DS in $(aws quicksight list-data-sets --region "$AWS_REGION" --aws-account-id "$ACCOUNT_ID" \
+    --query "DataSetSummaries[?Name=='kiro_user_activity' || Name=='kiro_cur_view'].DataSetId" --output text); do
+  aws quicksight update-refresh-schedule --region "$AWS_REGION" --aws-account-id "$ACCOUNT_ID" --data-set-id "$DS" \
+    --schedule '{"ScheduleId":"cid","RefreshType":"FULL_REFRESH","ScheduleFrequency":{"Interval":"DAILY","Timezone":"Asia/Shanghai","TimeOfTheDay":"12:00"}}'
+done
+```
+
+如果某个数据集提示 schedule 不存在，把 `update-refresh-schedule` 换成 `create-refresh-schedule` 再执行一次。
 
 首次加载数据并检查看板：
 
@@ -264,6 +302,7 @@ aws quicksight describe-dashboard-definition --region "$AWS_REGION" \
 | 现象 | 原因与处理 |
 |---|---|
 | Lambda 返回 `total_files_copied: 0`，`errors` 为空 | 所有报告都已导入，这是正常的。如果是第一次运行，检查 2.4 中的路径，以及 `KiroSourceBuckets` 参数是否写对 |
+| Kiro 报告桶一直是空的（`aws s3 ls s3://<KIRO_BUCKET>/ --recursive` 没有任何对象） | 最常见的原因是 Kiro 控制台中的 S3 位置写成了桶根目录 `s3://<KIRO_BUCKET>/`，而桶策略只允许写 `kiro/*`。改成 `s3://<KIRO_BUCKET>/kiro/`，然后等下一个 02:00 UTC（见 2.4）。另外确认该 Kiro profile 下当天确实有用户使用过 Kiro |
 | `errors` 中有 `AccessDenied` | 检查桶策略中的显式 `Deny`，以及 KMS 的配置（见 4.3） |
 | 报告不在 `kiro/` 前缀下 | 主 stack 没有暴露前缀参数，Kiro 模块默认只读 `kiro/`。编辑 `data-collection/deploy/deploy-data-collection.yaml`，给 `KiroUserActivityModule` 的 `Parameters` 加上 `KiroActivityPrefix: "<你的前缀>/"`，然后重新上传模板并更新 stack |
 | 创建 view 时报 `usage_limit` 列不存在 | Data Collection 不是 #495 版本。确认 4.2 使用的是你自己的模板桶，并且 `CFNSourceBucket` 也指向这个桶 |
@@ -279,7 +318,7 @@ aws quicksight describe-dashboard-definition --region "$AWS_REGION" \
 
 两个 PR 都在官方发布版本中可用后，切回官方版本：
 
-1. **Data Collection**：用官方模板 `https://aws-managed-cost-intelligence-dashboards-us-east-1.s3.amazonaws.com/cfn/data-collection/deploy-data-collection.yaml` 更新 `CidDataCollectionStack`，并把 `CFNSourceBucket` 改回 `aws-managed-cost-intelligence-dashboards`。表结构相同，不需要重新导入数据。之后可以删除模板桶 `TEMPLATE_BUCKET`。
+1. **Data Collection**：用官方模板 `https://aws-managed-cost-intelligence-dashboards-us-east-1.s3.amazonaws.com/cfn/data-collection/deploy-data-collection.yaml` 更新 `CidDataCollectionStack`，并把 `CFNSourceBucket` 改回 `aws-managed-cost-intelligence-dashboards`。表结构相同，不需要重新导入数据。之后可以删除模板桶 `TEMPLATE_BUCKET`（如果已经用附录中的 CDK stack 纳管，见附录中的“删除”说明）。
 2. **看板**：执行 `cid-cmd update --recursive --dashboard-id kiro-user-activity`（不带 `--resources`，使用官方目录中的版本）。
 
 ---
@@ -294,6 +333,8 @@ aws cloudformation delete-stack --region "$AWS_REGION" --stack-name CID-DataExpo
 
 数据桶 `cid-data-<账户ID>` 和模板桶需要另外确认后手动清空、删除。Kiro 报告桶不受影响。
 
+如果用附录中的 CDK stack `CID-Kiro-Buckets` 纳管了两个桶：这个 stack 开启了终止保护，所有资源都是 `Retain`，删除 stack 只会解除纳管，**不会删除桶**。见附录中的“删除”说明。
+
 ---
 
 ## 附录：使用独立的 Data Collection 账户（AWS 推荐）
@@ -307,3 +348,94 @@ aws cloudformation delete-stack --region "$AWS_REGION" --stack-name CID-DataExpo
 | `ManagementAccountID` | A | A |
 | Kiro 报告桶策略 | 一般不需要修改 | **必须**在 A 的 Kiro 桶上添加 `BucketPolicyExample` 中的读取语句（输出在 B 的 Kiro 子 stack 中） |
 | SSE-KMS | 同账户，IAM 授权即可 | A 的 key policy 必须添加 `KmsKeyPolicyExample` 中的语句 |
+
+---
+
+## 附录：用 CDK 纳管 Kiro 报告桶和模板桶
+
+2.4 中的 Kiro 报告桶和 4.1 中的模板桶都是用 CLI 创建的，不属于任何 stack。`infra/kiro-buckets/` 是一个 CDK（TypeScript）应用，用 `cdk import` 把这两个已有的桶，以及 Kiro 报告桶的桶策略，**原样**纳入 stack `CID-Kiro-Buckets`。导入本身不会修改桶，之后再通过单独的一次部署做加固。
+
+| 资源（logical ID） | 对应的桶 | 说明 |
+|---|---|---|
+| `KiroReportBucket` + `KiroReportBucketPolicy` | `KIRO_BUCKET` | 桶策略包含两条语句：`KiroLogsWrite`（只允许 `q.amazonaws.com` 写 `kiro/*`）和 `DenyInsecureTransport` |
+| `CidTemplateBucket` | `TEMPLATE_BUCKET` | 加固后新建 `CidTemplateBucketPolicy`（`DenyInsecureTransport`） |
+
+- 所有资源都是 `DeletionPolicy: Retain` 和 `UpdateReplacePolicy: Retain`，stack 开启了终止保护。
+- 使用 L1（`Cfn*`）构造，并用 `overrideLogicalId` 固定 logical ID。导入后**不要修改 logical ID**，否则 CloudFormation 会替换（新建）桶。
+- 只适用于本文的单账户场景（Kiro 报告桶、Kiro profile 和这个 stack 在同一个账户）。
+- 前提：账户已执行过 `cdk bootstrap`，本机有 Node.js 20 及以上版本。
+
+### A.1 准备配置
+
+账户相关的值放在 `config.json` 中，这个文件已经加入 `.gitignore`，不会提交到仓库：
+
+```bash
+cd infra/kiro-buckets
+npm ci
+cp config.example.json config.json
+```
+
+先读取两个桶的现有配置，然后按实际值编辑 `config.json`：
+
+```bash
+for B in "$KIRO_BUCKET" "$TEMPLATE_BUCKET"; do
+  echo "== $B"
+  aws s3api get-bucket-encryption --bucket "$B" --query 'ServerSideEncryptionConfiguration.Rules[0]'
+  aws s3api get-bucket-tagging    --bucket "$B" --query TagSet 2>/dev/null || echo "no tags"
+  aws s3api get-bucket-versioning --bucket "$B"
+  aws s3api get-bucket-policy     --bucket "$B" --query Policy --output text 2>/dev/null || echo "no policy"
+done
+```
+
+| 字段 | 填写 |
+|---|---|
+| `account` / `region` | 账户 A 和第 2.2 节的 Region |
+| `kiroBucket.name` / `templateBucket.name` | `KIRO_BUCKET` / `TEMPLATE_BUCKET` |
+| `kiroBucket.prefix` | `kiro/`，和 Kiro 控制台中的 S3 位置一致 |
+| `kiroBucket.kiroProfileRegion` | Kiro profile 所在的 Region（用于桶策略中的 `aws:SourceArn` 条件） |
+| `*.bucketKeyEnabled` / `*.tags` | 和上面命令的输出**完全一致** |
+| `hardening.*` | 导入前全部保持 `false` |
+
+本 stack 描述的是 SSE-S3（`AES256`）加密、阻止公共访问、`BucketOwnerEnforced` 的桶。如果你的桶使用 SSE-KMS、已经开启版本控制，或者桶策略中还有其他语句，需要先修改 `lib/kiro-buckets-stack.ts`，让它和现网一致，再执行导入。否则下一次部署会把这些配置改掉。
+
+### A.2 导入
+
+```bash
+npx cdk synth --strict
+npm run import      # 根据 config.json 生成 resource-mapping.json，然后执行 cdk import
+npm run drift       # 应显示 No drift detected
+```
+
+`cdk drift` 不检查桶策略（会显示为 unchecked），需要手工比对 `aws s3api get-bucket-policy` 的输出和 `cdk.out/CidKiroBuckets.template.json` 中的 `KiroReportBucketPolicy`。
+
+导入时不能同时添加 Output，所以导入后 `cdk diff` 会显示两个新增的 Output。再执行一次 `npx cdk deploy CidKiroBuckets` 即可，这一步不改动任何资源。
+
+### A.3 加固（单独部署）
+
+在 `config.json` 中把 `hardening.versioning` 和 `hardening.templateBucketTlsOnlyPolicy` 改为 `true`，然后：
+
+```bash
+npx cdk diff CidKiroBuckets      # 只能看到 [~] 修改和 [+] CidTemplateBucketPolicy，不能出现替换
+npx cdk deploy CidKiroBuckets
+```
+
+部署后会有这些变化：
+
+- 两个桶开启版本控制，并添加生命周期规则：非当前版本在 `noncurrentVersionExpirationDays`（默认 30）天后删除，未完成的分段上传 7 天后清理，清除过期的删除标记。注意：版本控制开启后**只能暂停，不能关闭**；
+- 模板桶新增只允许 HTTPS 访问的桶策略。CloudFormation 通过 HTTPS 读取模板，所以不影响 `CidDataCollectionStack` 的更新。可以用 `aws cloudformation validate-template --template-url https://${TEMPLATE_BUCKET}.s3.amazonaws.com/cfn/data-collection/v3.14.12/module-kiro-user-activity.yaml` 验证。
+
+### A.4 日常维护
+
+- 修改 Kiro 报告桶的前缀或桶策略时，改 `config.json` 或 `lib/kiro-buckets-stack.ts`，然后执行 `cdk diff` 和 `cdk deploy`，**不要再用 CLI 直接修改**，否则会产生漂移。
+- 如果换了 Kiro 报告桶，还要同步更新 `CidDataCollectionStack` 的参数 `KiroSourceBuckets`。
+
+### A.5 删除
+
+删除 stack 只会解除纳管，桶和其中的数据都会保留：
+
+```bash
+aws cloudformation update-termination-protection --region "$AWS_REGION" --stack-name CID-Kiro-Buckets --no-enable-termination-protection
+aws cloudformation delete-stack --region "$AWS_REGION" --stack-name CID-Kiro-Buckets
+```
+
+如果确实要删除桶，需要另外确认后手动清空，再删除桶。开启了版本控制的桶需要同时删除所有对象版本和删除标记。模板桶在切回官方模板（第 9 节）之前不能删除。

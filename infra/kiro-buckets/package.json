@@ -1,0 +1,24 @@
+{
+  "name": "kiro-buckets",
+  "version": "0.1.0",
+  "private": true,
+  "description": "CDK stack that adopts (imports) the Kiro report bucket and the CID template bucket",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "synth": "cdk synth --strict",
+    "diff": "cdk diff",
+    "import": "node scripts/make-mapping.mjs && cdk import CidKiroBuckets --resource-mapping resource-mapping.json",
+    "drift": "cdk drift CidKiroBuckets",
+    "mapping": "node scripts/make-mapping.mjs"
+  },
+  "dependencies": {
+    "aws-cdk-lib": "2.278.0",
+    "constructs": "10.8.1"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.11",
+    "aws-cdk": "2.1149.0",
+    "tsx": "4.23.15",
+    "typescript": "7.0.2"
+  }
+}

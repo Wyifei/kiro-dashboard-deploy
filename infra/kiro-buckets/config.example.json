@@ -1,0 +1,21 @@
+{
+  "account": "123456789012",
+  "region": "us-east-1",
+  "kiroBucket": {
+    "name": "kiro-user-activity-123456789012-us-east-1",
+    "prefix": "kiro/",
+    "kiroProfileRegion": "us-east-1",
+    "bucketKeyEnabled": true,
+    "tags": {}
+  },
+  "templateBucket": {
+    "name": "cid-kiro-templates-123456789012",
+    "bucketKeyEnabled": false,
+    "tags": {}
+  },
+  "hardening": {
+    "versioning": false,
+    "noncurrentVersionExpirationDays": 30,
+    "templateBucketTlsOnlyPolicy": false
+  }
+}

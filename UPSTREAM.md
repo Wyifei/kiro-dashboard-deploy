@@ -14,6 +14,7 @@
 - `dashboard/kiro-user-activity/CHANGELOG.md` ← `changes/CHANGELOG-kiro-user-activity.md`
 - `data-collection/version.json` ← `data-collection/utils/version.json`
 - `scripts/upload-templates.sh` 为本仓库新增，作用等同上游 `data-collection/utils/upload.sh`
+- `infra/kiro-buckets/` 为本仓库新增：用 CDK 纳管 Kiro 报告桶和模板桶（见 README 附录），不来自上游
 
 两个 PR 合入上游后，应改回使用官方发布版本（见 README 的“PR 合入上游之后”一节）。
 
